@@ -315,6 +315,13 @@ class FullDuplexSocket(
         }
       var tcpConnected = false
       while (!Thread.currentThread().isInterrupted) {
+        // Re-arm OP_WRITE only while there is outbound data. Only this
+        // (selector) thread touches interestOps; send() just enqueues + wakes.
+        val writeKey = channel?.keyFor(sel)
+        if (tcpConnected && fingerprintVerified && writeKey != null && writeKey.isValid && outbound.isNotEmpty()) {
+          writeKey.interestOps(writeKey.interestOps() or SelectionKey.OP_WRITE)
+        }
+
         // Block with timeout to allow periodic wake-ups for dead connection detection
         sel.select(1000L) // 1 second timeout
 
@@ -334,8 +341,7 @@ class FullDuplexSocket(
         while (iter.hasNext()) {
           val key = iter.next().also { iter.remove() }
 
-          when {
-            key.isConnectable -> {
+            if (key.isValid && key.isConnectable) {
               val sc = key.channel() as SocketChannel
               if (sc.finishConnect()) {
                 tcpConnected = true
@@ -413,13 +419,14 @@ class FullDuplexSocket(
 
                 // Now interested in both read and write (only if fingerprint is verified or not required)
                 if (fingerprintVerified) {
-                  sc.register(sel, SelectionKey.OP_READ or SelectionKey.OP_WRITE)
+                  // OP_WRITE is armed at the loop top only while outbound has data.
+                  sc.register(sel, SelectionKey.OP_READ)
                   emit(SocketEvent.ConnectEvent(this))
                 }
               }
             }
 
-            key.isReadable -> {
+            if (key.isValid && key.isReadable) {
               val sc = key.channel() as SocketChannel
               if (useTls) {
                 val bytesRead = sc.read(netInBuffer)
@@ -481,7 +488,8 @@ class FullDuplexSocket(
               }
             }
 
-            key.isWritable -> {
+            // Separate checks (not `when`) so a busy read side cannot starve writes.
+            if (key.isValid && key.isWritable) {
               val sc = key.channel() as SocketChannel
               if (useTls) {
                 val msg = outbound.poll()
@@ -513,8 +521,13 @@ class FullDuplexSocket(
                   }
                 }
               }
+              // Outbound queue drained: drop OP_WRITE so select() can block.
+              // A connected socket is almost always writable, so leaving
+              // OP_WRITE set makes select() return immediately (busy loop).
+              if (outbound.isEmpty() && key.isValid) {
+                key.interestOps(key.interestOps() and SelectionKey.OP_WRITE.inv())
+              }
             }
-          }
         }
       }
     } catch (err: Throwable) {
