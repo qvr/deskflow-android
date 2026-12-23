@@ -68,7 +68,11 @@ class FullDuplexSocket(
   /** The socket channel used for communication */
   @Volatile private var channel: SocketChannel? = null
 
-  /** Queue for outbound messages */
+  /**
+   * Queue for outbound messages. Only the selector thread removes messages, and
+   * only once they are fully written: a partly written message stays at the
+   * head, so later messages cannot overtake its remainder.
+   */
   private val outbound = LinkedBlockingQueue<ByteBuffer>()
 
   /** The thread that runs the socket connection */
@@ -492,17 +496,18 @@ class FullDuplexSocket(
             if (key.isValid && key.isWritable) {
               val sc = key.channel() as SocketChannel
               if (useTls) {
-                val msg = outbound.poll()
+                val msg = outbound.peek()
                 if (msg != null) {
                   val netOutBuffer =
                     netOutBuffer ?: throw SSLException("netOutBuffer is null")
                   val sslEngine =
                     sslEngine ?: throw SSLException("sslEngine is null")
                   netOutBuffer.clear()
+                  // Consumes at most one TLS record (about 16 KB) of msg
                   val res = sslEngine.wrap(msg, netOutBuffer)
                   netOutBuffer.flip()
                   while (netOutBuffer.hasRemaining()) sc.write(netOutBuffer)
-                  if (msg.hasRemaining()) outbound.put(msg)
+                  if (!msg.hasRemaining()) outbound.remove()
                   if (
                     res.handshakeStatus !=
                       SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
@@ -511,14 +516,12 @@ class FullDuplexSocket(
                   }
                 }
               } else { // Drain one message at a time
-                val msg = outbound.poll()
+                val msg = outbound.peek()
 
                 if (msg != null) {
                   log.trace { "Writing ${msg.remaining()} bytes" }
-                  sc.write(msg) // If not fully written, put remainder back
-                  if (msg.hasRemaining()) {
-                    outbound.put(msg)
-                  }
+                  sc.write(msg) // May be partial; the remainder stays queued
+                  if (!msg.hasRemaining()) outbound.remove()
                 }
               }
               // Outbound queue drained: drop OP_WRITE so select() can block.
