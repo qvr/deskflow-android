@@ -8,8 +8,10 @@ import android.view.InputEvent;
 import android.view.MotionEvent;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.FileDescriptor;
+import java.io.PrintStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -85,6 +87,18 @@ public final class UhidMain {
   public static final int MSG_DETACH = 3;
   public static final int MSG_POINTER = 4;
   public static final int KEYBOARD_REPORT_SIZE = 8;
+
+  /** Messages to the app on stdout, see {@link ClipboardWatcher}. */
+  public static final int OUT_CLIPBOARD_READY = 1;
+
+  public static final int OUT_CLIPBOARD_TEXT = 2;
+  public static final int MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024;
+
+  /** ClipData label for clips received from the server. */
+  public static final String INBOUND_CLIP_LABEL = "deskflow_clipboard";
+
+  /** Value of ClipDescription.EXTRA_IS_SENSITIVE (API 33+). */
+  public static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
 
   /**
    * Big-endian: action, actionButton, buttonState, metaState, displayId (int32); x, y, hScroll,
@@ -193,11 +207,24 @@ public final class UhidMain {
     System.exit(0);
   }
 
+  private static void startClipboardWatcher() {
+    PrintStream stdout = System.out;
+    // stdout carries binary messages from here on; keep stray prints out of it.
+    System.setOut(System.err);
+    try {
+      new ClipboardWatcher(new DataOutputStream(stdout)).start();
+      log("clipboard watcher ready");
+    } catch (Throwable err) {
+      log("clipboard watcher unavailable: " + err);
+    }
+  }
+
   private static void pump(FileDescriptor fd) throws Exception {
     DataInputStream input = new DataInputStream(new BufferedInputStream(System.in));
     byte[] payload = new byte[255];
     // Resolve the injection methods now rather than on the first mouse event.
     Pointer.warmUp();
+    startClipboardWatcher();
     while (true) {
       int type;
       try {
@@ -491,7 +518,7 @@ public final class UhidMain {
     if (n != bytes.length) throw new IllegalStateException("short write: " + n + "/" + bytes.length);
   }
 
-  private static void log(String msg) {
+  static void log(String msg) {
     System.err.println(TAG + ": " + msg);
     try {
       Log.i(TAG, msg);

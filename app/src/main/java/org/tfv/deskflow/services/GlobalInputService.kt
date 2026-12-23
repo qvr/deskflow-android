@@ -82,9 +82,11 @@ import org.tfv.deskflow.client.util.Keyboard
 import org.tfv.deskflow.client.util.logging.KLoggingManager
 import org.tfv.deskflow.components.GlobalKeyboardManager
 import org.tfv.deskflow.data.appPrefsStore
+import org.tfv.deskflow.services.shizuku.ShizukuHelperProcess
 import org.tfv.deskflow.services.shizuku.ShizukuInputBridge
 import org.tfv.deskflow.services.shizuku.ShizukuKeyboardInjector
 import org.tfv.deskflow.services.shizuku.ShizukuMouseInjector
+import org.tfv.deskflow.uhid.UhidMain
 import org.tfv.deskflow.ext.canDrawOverlays
 import org.tfv.deskflow.ext.getScreenSize
 import org.tfv.deskflow.ext.sendServiceConnectionEvent
@@ -671,7 +673,7 @@ class GlobalInputService : AccessibilityService() {
                       ClipboardData.Format.Text -> {
                         log.debug { "SetClipboard: Text(${variant.data.size})" }
                         val text = String(variant.data, Charsets.UTF_8)
-                        ClipData.newPlainText(INBOUND_CLIP_LABEL, text)
+                        ClipData.newPlainText(UhidMain.INBOUND_CLIP_LABEL, text)
                       }
 
                       else -> {
@@ -961,6 +963,7 @@ class GlobalInputService : AccessibilityService() {
     globalInputPending = false
 
     serviceScope.cancel()
+    ShizukuHelperProcess.onClipboardText = null
     serviceClient.unbind()
     shizukuMouse.releaseAll()
     ShizukuInputBridge.setWanted(false)
@@ -2103,9 +2106,38 @@ class GlobalInputService : AccessibilityService() {
     get() =
       imeManager.enabledInputMethodList.any { it.id == deskflowImeInfo?.id }
 
+  /** Send text copied on this device to the server. */
+  private fun sendClipboardText(text: String) {
+    val clipboardData =
+      ClipboardData(
+        0,
+        0,
+        mapOf(
+          ClipboardData.Format.Text to
+            ClipboardData.Variant(ClipboardData.Format.Text, text.toByteArray())
+        ),
+      )
+    val result =
+      serviceClient.setClipboardData(
+        Bundle().apply { putSerializable("clipboardData", clipboardData) }
+      )
+    if (result?.ok != true) log.warn { "Clipboard not sent: ${result?.message}" }
+  }
+
+  /** Text from the Shizuku helper, which already dropped sensitive and server clips. */
+  private val onHelperClipboardText: (String) -> Unit = { text ->
+    globalInputHandler.post {
+      runCatching { sendClipboardText(text) }
+        .onSuccess { log.debug { "Clipboard from Shizuku helper (${text.length} chars)" } }
+        .onFailure { log.error(it) { "unable to update clipboard" } }
+    }
+  }
+
   private val onClipboardChanged =
     object : ClipboardManager.OnPrimaryClipChangedListener {
       override fun onPrimaryClipChanged() {
+        // The Shizuku helper reports the same change; don't send it twice.
+        if (ShizukuHelperProcess.clipboardAvailable) return
         catch({
           val clip = clipboard.primaryClip
 
@@ -2115,7 +2147,7 @@ class GlobalInputService : AccessibilityService() {
 
           // Don't echo a clip we just received from the server back to it
           // (that would also steal clipboard ownership on the server).
-          if (clipDesc.label == INBOUND_CLIP_LABEL) {
+          if (clipDesc.label == UhidMain.INBOUND_CLIP_LABEL) {
             log.debug { "ignoring clip set from server" }
             return@catch
           }
@@ -2123,7 +2155,7 @@ class GlobalInputService : AccessibilityService() {
           // Password managers / autofill mark their clips sensitive; never relay
           // those to the server. ClipDescription.EXTRA_IS_SENSITIVE is API 33+,
           // so use its value directly (minSdk is 31).
-          if (clipDesc.extras?.getBoolean(EXTRA_IS_SENSITIVE, false) == true) {
+          if (clipDesc.extras?.getBoolean(UhidMain.EXTRA_IS_SENSITIVE, false) == true) {
             log.debug { "ignoring sensitive clip" }
             return@catch
           }
@@ -2146,21 +2178,7 @@ class GlobalInputService : AccessibilityService() {
             log.warn { "ignoring empty clipdata \"${text}\"" }
             return@catch
           }
-          val clipboardData =
-            ClipboardData(
-              0,
-              0,
-              mapOf(
-                ClipboardData.Format.Text to
-                  ClipboardData.Variant(
-                    ClipboardData.Format.Text,
-                    text.toByteArray(),
-                  )
-              ),
-            )
-          serviceClient.setClipboardData(
-            Bundle().apply { putSerializable("clipboardData", clipboardData) }
-          )
+          sendClipboardText(text)
         }) { err: Throwable ->
           log.error(err) { "unable to update clipboard" }
         }
@@ -2197,6 +2215,7 @@ class GlobalInputService : AccessibilityService() {
     val imeId = deskflowImeInfo
     Log.i(TAG, "imeId=$imeId,imeEnabled=$isDeskflowImeEnabled")
     clipboard.addPrimaryClipChangedListener(this.onClipboardChanged)
+    ShizukuHelperProcess.onClipboardText = onHelperClipboardText
 
     sendServiceConnectionEvent<GlobalInputService>()
 
@@ -2294,12 +2313,6 @@ class GlobalInputService : AccessibilityService() {
   // }
 
   companion object {
-    /** ClipData label for clips received from the server. */
-    private const val INBOUND_CLIP_LABEL = "deskflow_clipboard"
-
-    /** Value of ClipDescription.EXTRA_IS_SENSITIVE (API 33+). */
-    private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
-
     /** Pointer push-rate bounds; see [pointerApplyIntervalMs]. */
     private const val POINTER_MIN_HZ = 125
     private const val POINTER_MAX_HZ = 250
