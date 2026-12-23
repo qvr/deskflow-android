@@ -51,6 +51,14 @@ class MessageHandler(
   var isScreenActive: Boolean = false
     private set
 
+  /**
+   * Sequence number of the last Enter message. Clipboard messages must carry it:
+   * the server ignores those with a lower number than the clipboard it has.
+   */
+  @Volatile
+  var sequenceNumber: Int = 0
+    private set
+
   @Volatile private var keepAliveServerTimestamp: Long = 0L
   private var keepAliveFuture: ScheduledFuture<Void>? = null
 
@@ -172,6 +180,7 @@ class MessageHandler(
 
       is EnterMessage -> {
         log.info { "Entered client screen" }
+        sequenceNumber = message.sequenceNumber
         isScreenActive = true
         ClipboardSendManager.clearPendingClipboardDataMessages()
         ClientEventBus.emit(ScreenEvent.Enter)
@@ -190,7 +199,6 @@ class MessageHandler(
         log.info {
           "Grab Clipboard (id=${message.id},sequenceNumber=${message.sequenceNumber})"
         }
-        ClipboardSendManager.receivedSequenceNumber(message.sequenceNumber)
       }
 
       is ClipboardDataMessage -> {
@@ -198,7 +206,6 @@ class MessageHandler(
           "Clipboard Data (id=${message.id},sequenceNumber=${message.sequenceNumber},marker=${message.marker})"
         }
 
-        ClipboardSendManager.receivedSequenceNumber(message.sequenceNumber)
         if (isScreenActive) clipboardReceiveManager.submitMessage(message)
         else clipboardReceiveManager.reset()
       }
