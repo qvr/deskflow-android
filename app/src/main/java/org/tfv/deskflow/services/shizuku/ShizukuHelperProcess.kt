@@ -2,6 +2,7 @@ package org.tfv.deskflow.services.shizuku
 
 import android.content.Context
 import android.content.pm.PackageManager
+import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.lang.reflect.Method
 import org.tfv.deskflow.client.util.logging.KLoggingManager
@@ -11,7 +12,8 @@ import rikka.shizuku.Shizuku
 /**
  * Runs the shell-user helper process ([UhidMain]) through Shizuku and feeds
  * it messages on stdin: virtual keyboard reports for [ShizukuKeyboardInjector]
- * and mouse events for [ShizukuInputBridge].
+ * and mouse events for [ShizukuInputBridge]. While it runs it also reports text
+ * copied on the device, see [onClipboardText].
  *
  * One process serves both. Each feature [acquire]s it while it needs it and
  * [release]s it afterwards; the process stops when nobody holds it.
@@ -67,6 +69,18 @@ object ShizukuHelperProcess {
 
   /** Called on a background thread when the running helper can't inject pointer events. */
   @Volatile var onPointerUnavailable: (() -> Unit)? = null
+
+  /**
+   * Called on a background thread with text copied on this device. Android
+   * hides the clipboard from the app itself unless it's focused or its IME is
+   * the default one.
+   */
+  @Volatile var onClipboardText: ((String) -> Unit)? = null
+
+  /** True while the running helper watches the clipboard. */
+  @Volatile
+  var clipboardAvailable: Boolean = false
+    private set
 
   /**
    * True while the helper process runs. Tracked here rather than via
@@ -176,12 +190,38 @@ object ShizukuHelperProcess {
         process = p
         stdin = DataOutputStream(p.outputStream)
         pointerAvailable = true
+        clipboardAvailable = false
         Thread({ watch(p) }, "shizuku-helper-log").apply { isDaemon = true }.start()
+        Thread({ readMessages(p) }, "shizuku-helper-out").apply { isDaemon = true }.start()
         log.info { "Helper started" }
         true
       }
       .onFailure { log.error(it) { "Failed to start helper" } }
       .getOrDefault(false)
+  }
+
+  /** Reads `[type:u8][len:i32][payload]` messages from the helper's stdout until it exits. */
+  private fun readMessages(p: Process) {
+    runCatching {
+        DataInputStream(p.inputStream.buffered()).use { input ->
+          while (true) {
+            val type = input.read()
+            if (type < 0) break
+            val len = input.readInt()
+            check(len in 0..UhidMain.MAX_CLIPBOARD_BYTES) { "bad message length $len" }
+            val payload = ByteArray(len).also { input.readFully(it) }
+            if (!isCurrent(p)) break
+            when (type) {
+              UhidMain.OUT_CLIPBOARD_READY -> clipboardAvailable = true
+              UhidMain.OUT_CLIPBOARD_TEXT -> onClipboardText?.invoke(String(payload, Charsets.UTF_8))
+              else -> log.warn { "Unknown helper message type $type" }
+            }
+          }
+        }
+      }
+      .onFailure { if (isCurrent(p)) log.warn(it) { "Reading helper messages failed" } }
+    // Let the app's own clipboard listener take over again.
+    synchronized(this) { if (process == null || process === p) clipboardAvailable = false }
   }
 
   private fun watch(p: Process) {
@@ -219,6 +259,7 @@ object ShizukuHelperProcess {
     stdin = null
     process = null
     pointerAvailable = false
+    clipboardAvailable = false
     log.info { "Helper stopped" }
   }
 }
