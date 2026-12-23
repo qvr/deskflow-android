@@ -55,9 +55,8 @@ object KLoggingManager {
 
     fun forwardingLogger(name: String): KLogger = forwardingLoggerMap.getOrPut(name) {
         when (androidLoggerClazz) {
-            null -> {
-                throw Error("Android logger not available, ensure you are running on Android or have the AndroidForwardingLogger class in your classpath.")
-            }
+            // Nothing to forward to outside the app (CLI client, unit tests)
+            null -> logger(name)
 
             else -> androidLoggerClazz.getDeclaredConstructor(String::class.java)
                 .newInstance(name) as KLogger

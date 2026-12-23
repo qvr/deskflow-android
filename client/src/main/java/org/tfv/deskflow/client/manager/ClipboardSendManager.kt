@@ -22,19 +22,16 @@
  * SOFTWARE.
  */
 
-@file:OptIn(ExperimentalAtomicApi::class)
-
 package org.tfv.deskflow.client.manager
 
 import org.tfv.deskflow.client.io.msgs.ClipboardDataMessage
 import org.tfv.deskflow.client.io.msgs.ClipboardMessage
+import org.tfv.deskflow.client.io.msgs.Message
 import org.tfv.deskflow.client.models.ClipboardData
 import org.tfv.deskflow.client.models.ClipboardDataMarker
 import org.tfv.deskflow.client.util.logging.KLoggingManager
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
-import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 object ClipboardSendManager {
   const val MAX_CHUNK_SIZE = 512 * 1024
@@ -42,16 +39,6 @@ object ClipboardSendManager {
 
   private val lock = Any()
   private var pendingClipboardDataMessages: List<ClipboardDataMessage>? = null
-
-  private val sequenceNumberCounter = AtomicInt(0)
-
-  fun receivedSequenceNumber(seqNum: Int) {
-    synchronized(lock) {
-      val seqNums = listOf(seqNum, sequenceNumberCounter.load())
-      val maxSeqNum = seqNums.maxOrNull() ?: 0
-      sequenceNumberCounter.store(maxSeqNum + 1)
-    }
-  }
 
   /**
    * If there are available `ClipboardDataMessage(s)`
@@ -114,12 +101,26 @@ object ClipboardSendManager {
    * Finally, a `ClipboardDataMessage` with an end marker is sent to signify the completion
    * of the transfer.
    *
+   * The data is held back until the cursor leaves this screen. If it isn't on this
+   * screen, the data is sent right away.
+   *
    * @param messageHandler The handler responsible for sending messages to the server.
    * @param clipboardData The clipboard data to be sent.
    */
-  fun sendClipboard(messageHandler: MessageHandler, clipboardData: ClipboardData) {
-    val grabSequenceNumber = sequenceNumberCounter.addAndFetch(1)
-    val sequenceNumber = sequenceNumberCounter.addAndFetch(1)
+  fun sendClipboard(messageHandler: MessageHandler, clipboardData: ClipboardData) =
+    sendClipboard(
+      clipboardData,
+      messageHandler.sequenceNumber,
+      { messageHandler.isScreenActive },
+      messageHandler::sendMessage,
+    )
+
+  internal fun sendClipboard(
+    clipboardData: ClipboardData,
+    sequenceNumber: Int,
+    isScreenActive: () -> Boolean,
+    send: (Message) -> Unit,
+  ) {
     val msgs1 = mutableListOf<ClipboardDataMessage>()
     val msgs2 = mutableListOf<ClipboardDataMessage>()
     val rawData = clipboardData.toByteArray()
@@ -164,12 +165,16 @@ object ClipboardSendManager {
 
     msgs1.add(ClipboardDataMessage(0, sequenceNumber, endData))
     msgs2.add(ClipboardDataMessage(1, sequenceNumber, endData))
+
+    // Grab before the data becomes available, so a Leave can't send the data first.
+    send(ClipboardMessage(0, sequenceNumber))
+    send(ClipboardMessage(1, sequenceNumber))
     synchronized(lock) {
       pendingClipboardDataMessages = msgs1 + msgs2
     }
 
-    messageHandler.sendMessage(ClipboardMessage(0,grabSequenceNumber))
-    messageHandler.sendMessage(ClipboardMessage(1,grabSequenceNumber))
+    // Checked last: if the cursor left in the meantime, Leave had nothing to send.
+    if (!isScreenActive()) popPendingClipboardDataMessages()?.forEach(send)
   }
 
 }
